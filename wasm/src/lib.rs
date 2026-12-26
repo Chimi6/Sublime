@@ -583,7 +583,7 @@ fn parse_options(text: &[u8]) -> Result<(ConvertOptions, Vec<Setting>), String> 
                 options.copy.layout = Some(layout);
                 given.push(Setting::Layout);
             }
-            "colors" | "threshold" | "smoothing" | "corners" | "despeckle" => {
+            "shapes" | "colors" | "threshold" | "smoothing" | "corners" | "despeckle" => {
                 options
                     .trace
                     .set(key, value)
@@ -3172,7 +3172,7 @@ fn tracer_number(opened: Result<sublime::trace::Tracer, String>) -> i32 {
 
 #[cfg(any(feature = "svg", not(feature = "trimmed")))]
 /// Starts a run of tracer `handle` with `options` as `convert_with` takes
-/// them (`colors`, `threshold`, `smoothing`, `corners`, `despeckle`), in
+/// them (`shapes`, `colors`, `threshold`, `smoothing`, `corners`, `despeckle`), in
 /// place of one under way. 0, or 1 and why not.
 ///
 /// # Safety
@@ -3324,13 +3324,27 @@ fn option_json(json: &mut String, option: &Setting) {
             json.push_str("],\"default\":");
             json_string(json, copy_options::Layout::default().name());
         }
+        Setting::Shapes => {
+            json.push_str(",\"type\":\"choice\",\"values\":[");
+            for (index, shapes) in tracing::Outline::ALL.iter().enumerate() {
+                if index > 0 {
+                    json.push(',');
+                }
+                json_string(json, shapes.name());
+            }
+            json.push_str("],\"default\":");
+            json_string(json, tracing::Outline::default().name());
+        }
         // `auto`, `bw`, or a count from `min` to `max`.
         Setting::Colors => json.push_str(&format!(
             ",\"type\":\"integer\",\"min\":{},\"max\":{},\"values\":[\"auto\",\"bw\"],\"default\":\"auto\"",
             tracing::MIN_COLORS,
             tracing::MAX_COLORS
         )),
-        Setting::Threshold => json.push_str(",\"type\":\"integer\",\"min\":0,\"max\":255"),
+        // `auto`, `local`, or a lightness.
+        Setting::Threshold => json.push_str(
+            ",\"type\":\"integer\",\"min\":0,\"max\":255,\"values\":[\"auto\",\"local\"],\"default\":\"auto\"",
+        ),
         Setting::Smoothing => json.push_str(&format!(
             ",\"type\":\"integer\",\"min\":0,\"max\":100,\"default\":{}",
             tracing::DEFAULT_SMOOTHING

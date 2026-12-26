@@ -134,11 +134,69 @@ second drawing is taken when it is about as near to the picture, with a
 warning that a larger picture traces better. Transparency is an area like any
 other, not painted; areas that are see-through keep their opacity.
 
+### Black and white, and paper in shadow
+
+`--colors bw` parts black from white at one lightness, halfway between the
+means of the two groups that part best, or at `--threshold <n>`. On a
+photographed page that draws the shadows black, so there the light is divided
+out first (`light`): `--threshold local` asks for it, and without a threshold
+it is done when the picture is a page under uneven light.
+
+- **The light** is the lightness of the paper, by cells, 256 along the longer
+  side. Dark things up to 11 cells wide (4% of the picture) are filled from
+  what is round them; a shadow, being wider, stays and keeps its edge.
+- **A solid shape** is wider too. It is told from a shadow by its edge: a
+  shadow leaves over 38% of the paper's value and ink does not, nor does a
+  shadow have a colour of its own. Such a shape takes the light of the paper
+  around it, from its edge inwards, and so stays solid. A wide grey area on
+  paper is not to be told from a shadow, and becomes white.
+- **Ink and paper**: with the light gone, the threshold lies halfway from the
+  paper's value to the ink's, but at least five times the paper's own grain
+  below it, so that texture makes no specks and pencil is found.
+- **When it is done unasked.** All of these: 200 pixels or more on the longer
+  side, nothing transparent, the darkest light 20% to 85% of the brightest,
+  solid shapes over at most 60%, paper and ink together at least 88% and ink
+  at most half, and a grain or noise all over the paper, which a drawing has
+  not (nor has a photo that was smoothed: ask for `local` there).
+  Otherwise the drawing is what it was before. None of the drawings and
+  photos tried was taken for a page (`DOCS/benchmarks/trace.md`).
+
+### Pixel art
+
+`--shapes pixels` (`src/trace/pixels.rs`) draws the picture's own pixels
+instead: squares of one colour that share a side are one outline, with nothing
+but corners in it, a layer a colour, the commonest first. When nothing is
+transparent that one is a rectangle of the whole picture, as in any tracing;
+the others have holes where it shows. Drawn at its size the drawing is the
+picture, pixel for pixel, see-through pixels too (their colours are kept as
+they were read: multiplied by a small alpha they are not to be had back).
+Squares that touch at a corner only are two shapes.
+
+Every change of colour lies on a grid; its width is the greatest common
+divisor of their places and of the sides, and a unit of the drawing is a
+square of it. A picture cropped off its grid is drawn as exactly, by its
+pixels. `shape-rendering="crispEdges"` keeps browsers from letting what is
+behind show between two squares at other sizes; a program that does not heed it
+may show hairlines.
+
+Where there is no grid and there are more than 64 colours, one is looked for
+as compression leaves it: at least three quarters of the steps in lightness on it,
+by their height, and
+the middle of each square even. The squares get the middle value of that
+middle, and colours within 12 of a commoner one are that one. Taken only when
+there were over 256 colours or it makes them four times fewer, so that a
+palette is never touched, and reported.
+
+It takes none of the other options: every one of them would lose a pixel or a
+colour, so `--colors`, `--threshold`, `--smoothing`, `--corners` and
+`--despeckle` are refused beside it. So is a drawing of more than a million
+corners (a photo of half a megapixel; it would be over ten megabytes).
+
 What traces badly:
 
 - Gradients become bands of flat colour, and soft shadows bands of opacity.
-- Pixel art and sprites: round shapes in the right colours, but a guess;
-  details of a pixel or two are lost.
+- Pixel art and sprites, without `--shapes pixels`: round shapes in the right
+  colours, but a guess; details of a pixel or two are lost.
 - Thin coloured lines in a JPEG that keeps colours at half the resolution may
   come out in the colour of a darker line near them.
 - Text under about 12 pixels tall: strokes a pixel wide come out uneven.

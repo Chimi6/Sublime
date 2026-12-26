@@ -7,7 +7,7 @@ use sublime::converters::image;
 use sublime::draw::geom::{Path, Segment};
 use sublime::event::{Context, Event, Sink};
 use sublime::format::formats;
-use sublime::image::tracing::{Colors, TraceOptions};
+use sublime::image::tracing::{Colors, Outline, Threshold, TraceOptions};
 use sublime::image::{ColorType, Image};
 use sublime::io::png::read_png;
 use sublime::planner::PlanOptions;
@@ -103,7 +103,9 @@ fn trace_of(body: &str, size: u32) -> (Drawing, f64) {
     let svg =
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">{body}</svg>"#);
     let source = drawn(svg.as_bytes(), size);
-    let drawing = tracer(&source).trace(&TraceOptions::default());
+    let drawing = tracer(&source)
+        .trace(&TraceOptions::default())
+        .expect("traces");
     let wanted = drawn(svg.as_bytes(), 4 * size);
     let made = drawn(&written(&drawing), 4 * size);
     let off = difference(&wanted, &made);
@@ -219,10 +221,12 @@ fn colours_are_as_many_as_asked() {
     let source = drawn(svg, 200);
     let mut tracer = tracer(&source);
     let mut colors = |colors: Colors| {
-        let drawing = tracer.trace(&TraceOptions {
-            colors,
-            ..TraceOptions::default()
-        });
+        let drawing = tracer
+            .trace(&TraceOptions {
+                colors,
+                ..TraceOptions::default()
+            })
+            .expect("traces");
         let mut found: Vec<[u8; 4]> = drawing.layers.iter().map(|layer| layer.color).collect();
         found.sort_unstable();
         found.dedup();
@@ -252,11 +256,13 @@ fn the_threshold_moves_the_edge() {
     let mut tracer = tracer(&image);
     let mut widths = Vec::new();
     for threshold in [40, 100, 200] {
-        let drawing = tracer.trace(&TraceOptions {
-            colors: Colors::BlackAndWhite,
-            threshold: Some(threshold),
-            ..TraceOptions::default()
-        });
+        let drawing = tracer
+            .trace(&TraceOptions {
+                colors: Colors::BlackAndWhite,
+                threshold: Threshold::At(threshold),
+                ..TraceOptions::default()
+            })
+            .expect("traces");
         let made = drawn(&written(&drawing), 128);
         let row = &made.pixels[128 * 4 * 30..128 * 4 * 31];
         widths.push(row.chunks_exact(4).filter(|pixel| pixel[0] < 128).count());
@@ -298,8 +304,8 @@ fn runs_do_not_depend_on_those_before() {
         held.begin(&asked[2]);
         held.step();
         held.step();
-        let again = written(&held.trace(options));
-        let alone = written(&tracer(&source).trace(options));
+        let again = written(&held.trace(options).expect("traces"));
+        let alone = written(&tracer(&source).trace(options).expect("traces"));
         assert_eq!(again, alone, "{options:?}");
     }
 }
@@ -334,17 +340,18 @@ fn any_picture_is_traced() {
             pixels,
         };
         let options = TraceOptions {
+            shapes: Outline::Curves,
             colors: match round % 4 {
                 0 => Colors::Count(2 + random(5) as u8),
                 1 => Colors::BlackAndWhite,
                 _ => Colors::Auto,
             },
-            threshold: None,
+            threshold: Threshold::Auto,
             smoothing: Some(random(101) as u8),
             corners: Some(random(101) as u8),
             despeckle: Some(random(5)),
         };
-        let drawing = tracer(&image).trace(&options);
+        let drawing = tracer(&image).trace(&options).expect("traces");
         for layer in &drawing.layers {
             let bounds = layer.path.control_bounds();
             assert!(bounds.is_finite(), "round {round}: {options:?}");
@@ -375,11 +382,13 @@ fn noise_is_bounded_and_warned_of() {
         color: ColorType::Rgb,
         pixels,
     };
-    let drawing = tracer(&image).trace(&TraceOptions {
-        colors: Colors::Count(64),
-        despeckle: Some(0),
-        ..TraceOptions::default()
-    });
+    let drawing = tracer(&image)
+        .trace(&TraceOptions {
+            colors: Colors::Count(64),
+            despeckle: Some(0),
+            ..TraceOptions::default()
+        })
+        .expect("traces");
     assert!(drawing.notes.is_photo);
     assert!(drawing.notes.despeckled.is_some());
     assert!(!drawing.notes.warnings().is_empty());
@@ -473,10 +482,12 @@ fn traced_jpeg(jpeg: &[u8], colors: Colors) -> Drawing {
     let mut context = Context::new(&mut told, &options);
     let format = image::reader_for("jpeg").expect("a reader");
     let mut tracer = image::open_tracer(format, jpeg, &mut context).expect("opens");
-    tracer.trace(&TraceOptions {
-        colors,
-        ..TraceOptions::default()
-    })
+    tracer
+        .trace(&TraceOptions {
+            colors,
+            ..TraceOptions::default()
+        })
+        .expect("traces")
 }
 
 const MASK: &str = r##"<path d="M10 15C30 20 40 30 50 31C60 30 70 20 90 15C93 40 89 60 75 75C65 86 55 90 50 94C45 90 35 86 25 75C11 60 7 40 10 15z" fill="#1b3a8f"/><path d="M25 47C32 44 40 47 44 56C36 58 29 55 25 47z" fill="#fff"/>"##;
@@ -556,10 +567,12 @@ fn pixel_art_keeps_its_colours() {
     let sprite = sprite();
     let mut tracer = tracer(&sprite);
     for count in [8, 12] {
-        let drawing = tracer.trace(&TraceOptions {
-            colors: Colors::Count(count),
-            ..TraceOptions::default()
-        });
+        let drawing = tracer
+            .trace(&TraceOptions {
+                colors: Colors::Count(count),
+                ..TraceOptions::default()
+            })
+            .expect("traces");
         let mut colors: Vec<[u8; 4]> = drawing.layers.iter().map(|layer| layer.color).collect();
         colors.sort_unstable();
         colors.dedup();
@@ -570,11 +583,309 @@ fn pixel_art_keeps_its_colours() {
         let is_mark = |color: &[u8; 4]| color[0] > 200 && color[1] > 130 && color[2] < 120;
         assert!(colors.iter().any(is_mark), "{count}: {colors:?}");
     }
-    let drawing = tracer.trace(&TraceOptions::default());
+    let drawing = tracer.trace(&TraceOptions::default()).expect("traces");
     assert!(drawing.notes.is_art);
     let warnings = drawing.notes.warnings();
     assert!(
         warnings.iter().any(|warning| warning.contains("small")),
         "{warnings:?}"
     );
+}
+
+/// A picture from a function of column and row.
+fn painted(width: u32, height: u32, color: impl Fn(u32, u32) -> [u8; 4]) -> Image {
+    let places = (0..height).flat_map(|row| (0..width).map(move |column| (column, row)));
+    Image {
+        width,
+        height,
+        color: ColorType::Rgba,
+        pixels: places
+            .flat_map(|(column, row)| color(column, row))
+            .collect(),
+    }
+}
+
+fn enlarged(image: &Image, size: u32) -> Image {
+    painted(image.width * size, image.height * size, |column, row| {
+        let at = 4 * ((row / size) * image.width + column / size) as usize;
+        [0, 1, 2, 3].map(|part| image.pixels[at + part])
+    })
+}
+
+const PIXELS: TraceOptions = TraceOptions {
+    shapes: Outline::Pixels,
+    colors: Colors::Auto,
+    threshold: Threshold::Auto,
+    smoothing: None,
+    corners: None,
+    despeckle: None,
+};
+
+/// Every pixel comes back in its own colour, see-through ones too, whatever
+/// its neighbours are, and by the pixels it was made of when enlarged.
+#[test]
+fn pixels_come_back_as_they_were() {
+    let mut state = 11u32;
+    let mut random = move |below: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) % below
+    };
+    let colors: [[u8; 4]; 7] = [
+        [0, 0, 0, 0],
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+        [220, 30, 31, 255],
+        [40, 60, 200, 128],
+        [201, 100, 7, 3],
+        [200, 101, 9, 3],
+    ];
+    for round in 0..300 {
+        let (width, height) = (1 + random(12), 1 + random(12));
+        let (first, many) = (random(2), 1 + random(6));
+        let cells: Vec<[u8; 4]> = (0..width * height)
+            .map(|_| colors[(first + random(many)) as usize])
+            .collect();
+        let small = painted(width, height, |column, row| {
+            cells[(row * width + column) as usize]
+        });
+        for size in [1, 2, 5] {
+            let picture = enlarged(&small, size);
+            let drawing = tracer(&picture).trace(&PIXELS).expect("traces");
+            let is_plain = cells.iter().all(|cell| *cell == cells[0]);
+            let found = drawing.pixel_size.expect("a size");
+            assert!(is_plain || found % size == 0, "round {round}: {found}");
+            assert!(drawing.notes.warnings().is_empty());
+            let back = drawn(&written(&drawing), picture.width);
+            assert_eq!(back.pixels, picture.pixels, "round {round}, {size}");
+            let mut fills: Vec<[u8; 4]> = drawing.layers.iter().map(|layer| layer.color).collect();
+            fills.sort_unstable();
+            let mut wanted: Vec<[u8; 4]> =
+                cells.iter().filter(|cell| cell[3] > 0).copied().collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+            assert_eq!(fills, wanted, "round {round}");
+        }
+    }
+}
+
+/// Equal neighbours are one outline of corners only, a hole its own, and
+/// squares that touch at a corner two.
+#[test]
+fn equal_pixels_are_joined() {
+    let path = |picture: &Image| {
+        let drawing = tracer(picture).trace(&PIXELS).expect("traces");
+        String::from_utf8(written(&drawing)).expect("text")
+    };
+    let (ink, clear) = ([9, 9, 9, 255], [0; 4]);
+    let ring = painted(4, 3, |column, row| {
+        let is_hole = row == 1 && (column == 1 || column == 2);
+        if is_hole { clear } else { ink }
+    });
+    let ring = path(&ring);
+    assert!(
+        ring.contains(r#"viewBox="0 0 4 3" shape-rendering="crispEdges""#),
+        "{ring}"
+    );
+    assert!(
+        ring.contains(r##"<path fill="#090909" d="m0 0h4v3H0zm1 2h2V1H1z"/>"##),
+        "{ring}"
+    );
+    let apart = painted(16, 16, |column, row| {
+        if (column < 8) == (row < 8) {
+            ink
+        } else {
+            clear
+        }
+    });
+    let apart = path(&apart);
+    assert!(
+        apart.contains(r#"width="16" height="16" viewBox="0 0 2 2""#),
+        "{apart}"
+    );
+    assert!(apart.contains(r#"d="m0 0h1v1H0zm1 1h1v1H1z""#), "{apart}");
+}
+
+/// Saved as a JPEG, the pixels are found by their grid and are in as many
+/// colours as before.
+#[test]
+fn enlarged_pixels_survive_a_jpeg() {
+    let small = painted(20, 15, |column, row| {
+        let away = (i64::from(column) - 9).pow(2) + (i64::from(row) - 7).pow(2);
+        match away {
+            0..5 => [250, 220, 60, 255],
+            5..30 => [200, 40, 50, 255],
+            _ if (column + row) % 5 == 0 => [30, 40, 110, 255],
+            _ => [235, 240, 250, 255],
+        }
+    });
+    for quality in [60, 90] {
+        let options = ConvertOptions {
+            quality: Some(quality),
+            ..ConvertOptions::default()
+        };
+        let mut png = Vec::new();
+        let large = enlarged(&small, 10);
+        let mut told = Told::default();
+        let mut context = Context::new(&mut told, &options);
+        let (format, _) = image::writer_for("jpeg").expect("a writer");
+        image::encode_pixels(
+            &large.pixels,
+            large.width,
+            large.height,
+            ColorType::Rgba,
+            format,
+            &mut png,
+            &mut context,
+        )
+        .expect("encodes");
+        let mut traced = ConvertOptions::default();
+        traced.trace.shapes = Outline::Pixels;
+        let (svg, told) = convert(&png, "jpeg", "svg", &traced);
+        assert!(
+            told.warnings[0].contains("enlarged 10 times"),
+            "{:?}",
+            told.warnings
+        );
+        let back = drawn(&svg, 20);
+        assert_eq!((back.width, back.height), (20, 15));
+        let off = back.pixels.iter().zip(&small.pixels);
+        let off = off.map(|(one, other)| one.abs_diff(*other)).max();
+        assert!(off <= Some(12), "{off:?} at quality {quality}");
+        assert_eq!(String::from_utf8_lossy(&svg).matches("<path").count(), 4);
+    }
+}
+
+/// A picture whose pixels are too many shapes is refused, one of many
+/// pixels but few shapes drawn, though it is large and busy.
+#[test]
+fn pixels_past_the_limit_are_refused() {
+    let noise = painted(700, 700, |column, row| {
+        let mixed = (column * 7919 + row * 104_729).wrapping_mul(2_654_435_761);
+        [
+            (mixed >> 24) as u8,
+            (mixed >> 16) as u8,
+            (mixed >> 8) as u8,
+            255,
+        ]
+    });
+    let refused = tracer(&noise).trace(&PIXELS).expect_err("refuses");
+    assert!(refused.to_string().contains("too much detail"));
+    let checked = painted(300, 300, |column, row| {
+        let is_dark = (column * 31 + row * 17) % 7 < 3;
+        if is_dark {
+            [10, 20, 30, 255]
+        } else {
+            [240, 230, 200, 255]
+        }
+    });
+    let large = enlarged(&checked, 5);
+    let drawing = tracer(&large).trace(&PIXELS).expect("traces");
+    assert_eq!(drawing.pixel_size, Some(5));
+    assert_eq!(drawn(&written(&drawing), 1500).pixels, large.pixels);
+}
+
+/// The pixels take no other option of the tracing.
+#[test]
+fn pixels_go_with_no_other_option() {
+    for (name, value) in [("colors", "4"), ("smoothing", "20"), ("despeckle", "0")] {
+        let mut options = TraceOptions::default();
+        assert!(options.set("shapes", "pixels").is_some());
+        assert_eq!(options.conflict(), None);
+        assert!(options.set(name, value).is_some());
+        assert!(
+            options
+                .conflict()
+                .is_some_and(|why| why.contains("--shapes pixels"))
+        );
+    }
+    assert!(TraceOptions::default().set("shapes", "squares").is_none());
+}
+
+/// A page of 480 by 360 with pen lines three pixels wide, a solid black
+/// square and a ring, its paper grained, under `light`; and its ink.
+fn page(light: impl Fn(f32, f32) -> f32) -> (Image, Vec<bool>) {
+    let is_ink = |column: u32, row: u32| {
+        let line = 40 + (column / 7 % 5) * 2;
+        let is_line = row < 160 && (row + 100 - line) % 40 < 3 && (30..450).contains(&column);
+        let is_square = (40..180).contains(&column) && (190..330).contains(&row);
+        let away = (column as f32 - 330.0).hypot(row as f32 - 260.0);
+        is_line || is_square || (50.0..70.0).contains(&away)
+    };
+    let mut state = 5u32;
+    let mut pixels = Vec::new();
+    let mut ink = Vec::new();
+    for row in 0..360u32 {
+        for column in 0..480u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = 1.0 + 0.06 * ((state >> 16) as f32 / 65_536.0 - 0.5);
+            let is_dark = is_ink(column, row);
+            let paper = if is_dark { 0.17 } else { 0.93 };
+            let light = light(column as f32 / 480.0, row as f32 / 360.0);
+            pixels.push((255.0 * paper * grain * light) as u8);
+            ink.push(is_dark);
+        }
+    }
+    let image = Image {
+        width: 480,
+        height: 360,
+        color: ColorType::Gray,
+        pixels,
+    };
+    (image, ink)
+}
+
+/// How many pixels are not as `ink` says, but for those beside an edge.
+fn wrong(drawing: &Drawing, ink: &[bool]) -> usize {
+    let made = drawn(&written(drawing), 480);
+    let is_plain = |at: usize| {
+        let near = [
+            at - 481,
+            at - 480,
+            at - 479,
+            at - 1,
+            at + 1,
+            at + 479,
+            at + 480,
+            at + 481,
+        ];
+        near.iter().all(|other| ink[*other] == ink[at])
+    };
+    let inside = (0..ink.len()).filter(|at| (1..359).contains(&(at / 480)) && at % 480 > 0);
+    let wrong = inside.filter(|at| (made.pixels[4 * at] < 128) != ink[*at] && is_plain(*at));
+    wrong.count()
+}
+
+/// A shadow, soft or hard, a fall of the light, or both, take nothing from
+/// a page and add nothing: its lines are there, its solid shapes are solid,
+/// and its paper is clean. One threshold drew the shadow black.
+#[test]
+fn a_page_in_shadow_is_ink_and_paper() {
+    let soft = |across: f32, down: f32| {
+        let into = ((across + 0.3 * down - 0.6) / 0.08).clamp(0.0, 1.0);
+        1.0 - 0.52 * into
+    };
+    let hard = |across: f32, down: f32| if across + 0.3 * down > 0.6 { 0.48 } else { 1.0 };
+    let falling = |across: f32, _: f32| 1.0 - 0.5 * across;
+    let both = |across: f32, down: f32| soft(across, down) * falling(across, down);
+    let lights: [&dyn Fn(f32, f32) -> f32; 4] = [&soft, &hard, &falling, &both];
+    for (place, light) in lights.iter().enumerate() {
+        let (image, ink) = page(light);
+        let mut tracer = tracer(&image);
+        for threshold in [Threshold::Auto, Threshold::Local] {
+            let drawing = tracer
+                .trace(&TraceOptions {
+                    colors: Colors::BlackAndWhite,
+                    threshold,
+                    ..TraceOptions::default()
+                })
+                .expect("traces");
+            let wrong = wrong(&drawing, &ink);
+            assert!(wrong < 20, "light {place}, {threshold:?}: {wrong}");
+            let outlines = drawing.layers.iter().flat_map(|layer| &layer.path.segments);
+            let outlines = outlines.filter(|segment| matches!(segment, Segment::Move(_)));
+            // Thirteen strokes in each of four lines, the square and the ring.
+            let count = outlines.count();
+            assert!(count < 65, "light {place}, {threshold:?}: {count}");
+        }
+    }
 }

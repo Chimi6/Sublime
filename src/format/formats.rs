@@ -292,6 +292,7 @@ pub static SVG: Format = Format {
         Setting::Scale,
     ],
     write_options: &[
+        Setting::Shapes,
         Setting::Colors,
         Setting::Threshold,
         Setting::Smoothing,

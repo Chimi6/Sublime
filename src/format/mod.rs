@@ -184,6 +184,8 @@ pub enum Setting {
     AdtsTags,
     /// `--codec`: what the sound of an M4A file is written as.
     Codec,
+    /// `--shapes`: what a traced drawing's shapes are made of (`Outline`).
+    Shapes,
     /// `--colors`: how many colours a traced drawing is made in.
     Colors,
     /// `--threshold`: the lightness that parts black from white.
@@ -230,6 +232,7 @@ impl Setting {
             Setting::DropUnsupported => "--drop-unsupported",
             Setting::AdtsTags => "--adts-tags",
             Setting::Codec => "--codec",
+            Setting::Shapes => "--shapes",
             Setting::Colors => "--colors",
             Setting::Threshold => "--threshold",
             Setting::Smoothing => "--smoothing",
@@ -336,11 +339,14 @@ impl Setting {
             Setting::Codec => {
                 "What the sound of an M4A file is: aac (encoded; an ADTS stream's AAC copied), flac (lossless: a FLAC file's frames copied, other sound encoded as FLAC), copy (the source's stream as it is, never encoded), or auto (AAC encoded where the build has the encoder, else a FLAC file's frames copied)."
             }
+            Setting::Shapes => {
+                "What the drawing's shapes are made of: curves (lines and curves along the picture's edges) or pixels (for pixel art: every pixel a square in its own colour, equal ones joined; found again when it was enlarged a whole number of times). With pixels no other option of the tracing is taken."
+            }
             Setting::Colors => {
                 "How many colours the drawing has: auto (as many as the picture is found to have), 2 to 64, or bw (black on white)."
             }
             Setting::Threshold => {
-                "With bw, the lightness from 0 to 255 below which the picture is black; found from the picture when absent."
+                "With bw, what is darker is black: a lightness from 0 to 255 for the whole picture, local (each place by the paper around it, for a page with shadows), or auto (found from the picture; local when it is a page under uneven light)."
             }
             Setting::Smoothing => {
                 "How freely the curves leave the picture's edges: 0 (every wobble kept) to 100 (the fewest, roundest curves)."
@@ -364,7 +370,9 @@ impl Setting {
             Setting::Dpi => "--dpi (default 150)".to_string(),
             Setting::Layout => "--layout (default faststart)".to_string(),
             Setting::Codec => "--codec (default auto)".to_string(),
+            Setting::Shapes => "--shapes (default curves)".to_string(),
             Setting::Colors => "--colors (default auto)".to_string(),
+            Setting::Threshold => "--threshold (default auto)".to_string(),
             Setting::Smoothing => format!("--smoothing (default {DEFAULT_SMOOTHING})"),
             Setting::Corners => format!("--corners (default {DEFAULT_CORNERS})"),
             Setting::Despeckle => format!("--despeckle (default {DEFAULT_DESPECKLE})"),

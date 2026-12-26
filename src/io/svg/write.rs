@@ -9,9 +9,18 @@ use crate::trace::Drawing;
 /// Writes `drawing` to `output`.
 pub fn write_svg(drawing: &Drawing, output: &mut dyn Write) -> io::Result<()> {
     let (width, height) = (drawing.width, drawing.height);
+    // Squares are counted in squares, and have no soft sides: between two
+    // that meet, a renderer would let what is behind them show through.
+    let size = drawing.pixel_size.unwrap_or(1).max(1);
+    let (columns, rows) = (width / size, height / size);
+    let sides = if drawing.pixel_size.is_some() {
+        " shape-rendering=\"crispEdges\""
+    } else {
+        ""
+    };
     writeln!(
         output,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\">"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {columns} {rows}\"{sides}>"
     )?;
     // Hundredths of a pixel, or tenths where the picture is large enough
     // that nobody could tell.

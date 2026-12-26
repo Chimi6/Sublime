@@ -145,7 +145,7 @@ the resize options every image writer takes: `width`, `height`,
 `no-audio`, `no-video`, `no-subtitles`, `audio-track`, `strip-metadata`, `rotate`,
 `start`, `end`, `layout` and `drop-unsupported` (see Video and audio
 files below), ADTS's `adts-tags` and M4A's `codec` (see AAC and M4A), and
-SVG's `colors`, `threshold`, `smoothing`, `corners` and `despeckle` (see
+SVG's `shapes`, `colors`, `threshold`, `smoothing`, `corners` and `despeckle` (see
 Tracing a picture into SVG), and
 HTML's `images`, for a document's pictures: `embed` puts them in the page
 as `data:` URIs, `names` makes each `src` the picture's path in the source
@@ -220,14 +220,15 @@ the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
 
 | Option | Values | Default | |
 |---|---|---|---|
+| `shapes` | `"curves"`, `"pixels"` | `"curves"` | `pixels` is for pixel art (below): every pixel a square in its own colour. It takes none of the options that follow (refused otherwise). |
 | `colors` | `"auto"`, 2 to 64, `"bw"` | `"auto"` | How many colours, transparency not counted; fewer, with a warning, when no more cover an area of their own. `auto`: as many as the picture is found to have, 24 at most by its flat areas. `bw`: black shapes on white. |
-| `threshold` | 0 to 255 | found from the picture | With `bw` only (refused otherwise): what is darker is black. |
+| `threshold` | `"auto"`, `"local"`, 0 to 255 | `"auto"` | With `bw` only (refused otherwise): what is darker is black. A number is for the whole picture; `local` is for each place by the paper around it, for photos and scans of paper with shadows; `auto` is `local` when the picture is a page under uneven light, and else one threshold found from the picture. |
 | `smoothing` | 0 to 100 | 50 | How far a curve may pass from the picture's edge. 0 keeps every wobble; 100 gives the fewest curves. |
 | `corners` | 0 to 100 | 50 | How readily a turn is a sharp corner. 0 rounds them all. |
 | `despeckle` | 0 to 10,000 | 4 | Areas of fewer pixels take the colour around them. |
 
-`formats()` lists them under `svg`'s `write_options` (`colors` as an
-`integer` with `values` for the two words it takes besides).
+`formats()` lists them under `svg`'s `write_options` (`colors` and
+`threshold` as an `integer` with `values` for the words they take besides).
 
 - **`trace(options, { signal })`** resolves to `{ status, svg, bytes,
   message, width, height, colors, nodes, warnings, losses }`: `svg` the
@@ -236,6 +237,16 @@ the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
   `nodes` how many points its lines and curves join at. `status` is
   `"converted-with-loss"` (a tracing always is), `"failed"` with the reason
   in `message` for an option it does not take, or `"cancelled"`.
+- **Pixel art** (`shapes: "pixels"`): nothing is smoothed and no colour lost.
+  Equal pixels that share a side are one square-cornered outline, and the
+  drawing has the picture's own pixels when it is drawn at its size. Art that
+  was enlarged a whole number of times is found by its grid: `pixel_size` in
+  the result is how many of the picture's pixels one square is wide (1 when it
+  was not), and the drawing's units are squares (`viewBox="0 0 16 16"` for a
+  sprite of 16 by 16, whatever `width` is). Such art saved as a JPEG or a
+  lossy WebP is found too, each square in the colour of its middle and colours
+  nearly alike as one, with a warning. A picture whose pixels make over a
+  million corners, or of more than 16 megapixels, ends `"failed"`.
 - **Stale runs end by themselves.** A call to `trace` cancels the run
   before it on the same tracer; so do `close()` and an aborted `signal`.
   The cancelled call resolves with `status: "cancelled"`: nothing is

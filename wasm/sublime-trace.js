@@ -131,10 +131,11 @@ export class Tracer {
   }
 
   /**
-   * Traces the picture with `options` (`colors`, `threshold`,
+   * Traces the picture with `options` (`shapes`, `colors`, `threshold`,
    * `smoothing`, `corners`, `despeckle`: the command line's flags) and
    * resolves to `{ status, svg, bytes, message, width, height, colors,
-   * nodes, warnings, losses }`. `status` is "converted-with-loss" (a
+   * nodes, warnings, losses }`, and `pixel_size` with `shapes: "pixels"`
+   * (how many of the picture's pixels a square is wide). `status` is "converted-with-loss" (a
    * tracing always is), "failed" with the reason in `message` (an option
    * it does not take), or "cancelled": a later `trace` was called on this
    * tracer, `close` was, or `signal` (an `AbortSignal`) was aborted. So

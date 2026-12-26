@@ -7,6 +7,7 @@ use std::cell::RefCell;
 
 use sublime::image::tracing::TraceOptions;
 use sublime::io::svg::write::write_svg;
+use sublime::map::HashSet;
 use sublime::trace::Tracer;
 
 thread_local! {
@@ -53,7 +54,8 @@ pub fn begin(handle: usize, options: &TraceOptions) -> Result<(), String> {
 pub struct Traced {
     pub svg: Vec<u8>,
     pub warnings: Vec<String>,
-    /// `{"width","height","colors":[...],"nodes"}`.
+    /// `{"width","height","colors":[...],"nodes"}`, and `"pixel_size"` for
+    /// a drawing of the picture's pixels.
     pub facts: String,
 }
 
@@ -62,22 +64,27 @@ pub fn step(handle: usize) -> Result<Option<Traced>, String> {
     let Some(drawing) = with(handle, Tracer::step)? else {
         return Ok(None);
     };
+    let drawing = drawing.map_err(|refused| refused.to_string())?;
     let mut svg = Vec::new();
     write_svg(&drawing, &mut svg).map_err(|error| error.to_string())?;
     let mut colors: Vec<String> = Vec::new();
+    let mut known = HashSet::new();
     for layer in &drawing.layers {
+        if !known.insert(layer.color) {
+            continue;
+        }
         let [red, green, blue, alpha] = layer.color;
         let mut color = format!("\"#{red:02x}{green:02x}{blue:02x}");
         if alpha < 255 {
             color.push_str(&format!("{alpha:02x}"));
         }
         color.push('"');
-        if !colors.contains(&color) {
-            colors.push(color);
-        }
+        colors.push(color);
     }
+    let pixel_size = drawing.pixel_size;
+    let pixel_size = pixel_size.map_or(String::new(), |size| format!(",\"pixel_size\":{size}"));
     let facts = format!(
-        "{{\"width\":{},\"height\":{},\"colors\":[{}],\"nodes\":{}}}",
+        "{{\"width\":{},\"height\":{},\"colors\":[{}],\"nodes\":{}{pixel_size}}}",
         drawing.width,
         drawing.height,
         colors.join(","),
