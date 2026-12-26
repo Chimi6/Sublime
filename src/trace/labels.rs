@@ -5,9 +5,10 @@
 //! judged by the pixels around, so that a line too thin to cover half of
 //! any pixel is still a line.
 
-use crate::image::tracing::{Colors, TraceOptions};
+use crate::image::tracing::{Colors, Threshold, TraceOptions};
 
 use super::color::{Mixed, Seen};
+use super::light;
 use super::math::exponential;
 use super::palette::{self, Bins, Cluster, Survey, differs};
 use super::raster::{Pixel, Raster};
@@ -789,7 +790,9 @@ fn is_ramp(raster: &Raster, index: usize) -> bool {
 
 /// The picture's lightness, moved so that `threshold` (found when absent)
 /// lies halfway between black and white: what is darker is nearer black.
-pub fn toned(raster: &Raster, threshold: Option<u8>) -> Raster {
+/// Where the light on a page is uneven (`light`), that is for each place
+/// its own.
+pub fn toned(raster: &Raster, threshold: Threshold) -> Raster {
     let light = |pixel: &Pixel| {
         let [red, green, blue, alpha] = *pixel;
         if alpha == 0 {
@@ -798,13 +801,36 @@ pub fn toned(raster: &Raster, threshold: Option<u8>) -> Raster {
         let plain = |value: u8| (u32::from(value) * 255 / u32::from(alpha)).min(255) as u8;
         crate::image::luma_of(plain(red), plain(green), plain(blue))
     };
-    let middle = threshold.unwrap_or_else(|| {
-        let mut counts = [0u64; 256];
-        for pixel in &raster.pixels {
-            counts[usize::from(light(pixel))] += u64::from(pixel[3]);
+    let lights: Vec<u8> = raster.pixels.iter().map(light).collect();
+    let is_asked = threshold == Threshold::Local;
+    let is_opaque = || raster.pixels.iter().all(|pixel| pixel[3] == 255);
+    // A picture with nothing behind it is no photo of a page.
+    let evened = match threshold {
+        Threshold::At(_) => None,
+        _ if is_opaque() => light::evened(raster, &lights, is_asked),
+        Threshold::Auto => None,
+        // What shows through is as white as paper.
+        Threshold::Local => {
+            let laid = raster.pixels.iter().zip(&lights).map(|(pixel, light)| {
+                let alpha = u32::from(pixel[3]);
+                ((u32::from(*light) * alpha + 127) / 255 + 255 - alpha) as u8
+            });
+            light::evened(raster, &laid.collect::<Vec<u8>>(), is_asked)
         }
-        parting(&counts)
-    });
+    };
+    if let Some(evened) = evened {
+        return in_grays(raster, evened.into_iter());
+    }
+    let middle = match threshold {
+        Threshold::At(middle) => middle,
+        _ => {
+            let mut counts = [0u64; 256];
+            for (pixel, light) in raster.pixels.iter().zip(&lights) {
+                counts[usize::from(*light)] += u64::from(pixel[3]);
+            }
+            parting(&counts)
+        }
+    };
     let middle = f32::from(middle).clamp(1.0, 254.0);
     let mut table = [0u8; 256];
     for (value, entry) in table.iter_mut().enumerate() {
@@ -816,12 +842,21 @@ pub fn toned(raster: &Raster, threshold: Option<u8>) -> Raster {
         };
         *entry = toned.round() as u8;
     }
+    in_grays(
+        raster,
+        lights.iter().map(|light| table[usize::from(*light)]),
+    )
+}
+
+/// The picture with these for its colours.
+fn in_grays(raster: &Raster, grays: impl Iterator<Item = u8>) -> Raster {
     let pixels = raster
         .pixels
         .iter()
-        .map(|pixel| {
+        .zip(grays)
+        .map(|(pixel, gray)| {
             let alpha = pixel[3];
-            let gray = u32::from(table[usize::from(light(pixel))]) * u32::from(alpha) / 255;
+            let gray = u32::from(gray) * u32::from(alpha) / 255;
             [gray as u8, gray as u8, gray as u8, alpha]
         })
         .collect();

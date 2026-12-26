@@ -9,7 +9,8 @@
 //! a pixel by how far it covers the pixels it crosses (`edge`), and lines
 //! and curves are fitted to it (`fit`); `shapes` puts the paths together.
 //!
-//! Pixel art can be drawn as it is instead, by its squares (`pixels`).
+//! For black and white of a page the light on it is divided out first
+//! (`light`). Pixel art can be drawn as it is instead, by its squares (`pixels`).
 //!
 //! `Tracer` holds a picture between runs, with what no change of an
 //! option undoes, so that a slider can be dragged. Nothing here knows
@@ -19,6 +20,7 @@ pub mod color;
 pub mod edge;
 pub mod fit;
 pub mod labels;
+pub mod light;
 mod math;
 pub mod order;
 pub mod palette;
@@ -36,7 +38,7 @@ use crate::draw::list::{Fill, Item};
 use crate::draw::paint::Paint;
 use crate::draw::raster::FillRule;
 use crate::draw::shape::Shape;
-use crate::image::tracing::{Colors, DEFAULT_DESPECKLE, Outline, TraceOptions};
+use crate::image::tracing::{Colors, DEFAULT_DESPECKLE, Outline, Threshold, TraceOptions};
 
 use crate::limits::{Budget, DRAW_HELD, DRAW_WORK};
 
@@ -199,7 +201,7 @@ impl Notes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Palette {
     colors: Colors,
-    threshold: Option<u8>,
+    threshold: Threshold,
 }
 
 /// The picture's areas before any speck is left out.
@@ -309,7 +311,7 @@ pub struct Tracer {
     is_framed: bool,
     /// The picture in grays, for black and white, and the threshold it
     /// was made with.
-    toned: Option<(Option<u8>, Raster, Survey)>,
+    toned: Option<(Threshold, Raster, Survey)>,
     sorted: Option<Sorted>,
     outlined: Option<Outlined>,
     run: Option<Run>,

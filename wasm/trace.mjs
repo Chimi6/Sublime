@@ -63,6 +63,18 @@ check(asked.colors.length === 3, `colors: 3 gives ${asked.colors}`);
 check(asked.svg === text((await sublime.convert(png, "png", "svg", options)).bytes), "the options are convert's");
 const twoTone = await tracer.trace({ colors: "bw", threshold: 90 });
 check(twoTone.colors.join() === "#ffffff,#000000", `bw: ${twoTone.colors}`);
+const page = new Uint8ClampedArray(400 * 300 * 4).fill(255);
+for (let at = 0, state = 1; at < 400 * 300; at += 1) {
+  state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+  const [column, row] = [at % 400, Math.floor(at / 400)];
+  const light = (column > 220 ? 0.5 : 1) * (1 + 0.05 * (state / 2 ** 32 - 0.5));
+  page.fill((row % 60 < 5 && column > 40 && column < 360 ? 40 : 235) * light, 4 * at, 4 * at + 3);
+}
+const shaded = await sublime.openTracer({ width: 400, height: 300, data: page });
+const [found, local] = [await shaded.trace({ colors: "bw" }), await shaded.trace({ colors: "bw", threshold: "local" })];
+check(found.svg === local.svg && found.colors.length === 2 && found.nodes < 100, `a page in shadow: ${found.nodes} nodes`);
+check((await shaded.trace({ colors: "bw", threshold: 128 })).svg !== local.svg, "a number is for the whole page");
+shaded.close();
 const again = await tracer.trace();
 check(again.svg === first.svg, "a run does not depend on those before");
 

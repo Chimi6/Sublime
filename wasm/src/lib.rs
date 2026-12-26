@@ -3341,7 +3341,10 @@ fn option_json(json: &mut String, option: &Setting) {
             tracing::MIN_COLORS,
             tracing::MAX_COLORS
         )),
-        Setting::Threshold => json.push_str(",\"type\":\"integer\",\"min\":0,\"max\":255"),
+        // `auto`, `local`, or a lightness.
+        Setting::Threshold => json.push_str(
+            ",\"type\":\"integer\",\"min\":0,\"max\":255,\"values\":[\"auto\",\"local\"],\"default\":\"auto\"",
+        ),
         Setting::Smoothing => json.push_str(&format!(
             ",\"type\":\"integer\",\"min\":0,\"max\":100,\"default\":{}",
             tracing::DEFAULT_SMOOTHING

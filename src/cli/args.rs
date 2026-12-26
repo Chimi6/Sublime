@@ -91,7 +91,9 @@ FLAGS
                       ones joined, by its real pixels when it was enlarged. Takes none of the options below.
   --colors <n>        SVG from a picture: how many colours, 2 to 64, auto (the default: as many as it
                       has), or bw (black on white).
-  --threshold <n>     With --colors bw: the lightness, 0 to 255, below which the picture is black.
+  --threshold <n>     With --colors bw: the lightness, 0 to 255, below which the picture is black, local
+                      (by the paper around each place, for a page with shadows), or auto (the default:
+                      found from the picture, and local when it is a page under uneven light).
   --smoothing <n>     SVG from a picture: 0 (every wobble of an edge kept) to 100 (the fewest curves); 50.
   --corners <n>       SVG from a picture: 0 (every corner rounded) to 100 (the most kept sharp); 50.
   --despeckle <px>    SVG from a picture: areas of fewer pixels take the colour around them; 4.

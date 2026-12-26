@@ -8,6 +8,7 @@ section under a version heading.
 
 ### Added
 
+- **Black and white tracing of paper with shadows** (`--colors bw`): photographed and scanned pages are traced by the paper around each place, so a hand's shadow or a dark corner stays white, thin lines and solid shapes stay whole, and paper texture makes no specks. It is done by itself when the picture is a page under uneven light; `--threshold local` asks for it, and `--threshold <n>` is one for the whole picture as before. Logos and drawings trace as they did.
 - **Pixel art into SVG as it is** (`sublime convert sprite.png sprite.svg --shapes pixels`; `shapes: "pixels"` in the browser): every pixel a square in its own colour, equal neighbours joined into one outline, nothing smoothed and no colour lost, so that the drawing at its size is the picture. Art enlarged a whole number of times is drawn by its real pixels (`pixel_size` in the browser's result), also after a JPEG or WebP has been at it.
 
 ## [1.10.1] - 2026-12-24

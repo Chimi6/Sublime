@@ -346,7 +346,7 @@ impl Setting {
                 "How many colours the drawing has: auto (as many as the picture is found to have), 2 to 64, or bw (black on white)."
             }
             Setting::Threshold => {
-                "With bw, the lightness from 0 to 255 below which the picture is black; found from the picture when absent."
+                "With bw, what is darker is black: a lightness from 0 to 255 for the whole picture, local (each place by the paper around it, for a page with shadows), or auto (found from the picture; local when it is a page under uneven light)."
             }
             Setting::Smoothing => {
                 "How freely the curves leave the picture's edges: 0 (every wobble kept) to 100 (the fewest, roundest curves)."
@@ -372,6 +372,7 @@ impl Setting {
             Setting::Codec => "--codec (default auto)".to_string(),
             Setting::Shapes => "--shapes (default curves)".to_string(),
             Setting::Colors => "--colors (default auto)".to_string(),
+            Setting::Threshold => "--threshold (default auto)".to_string(),
             Setting::Smoothing => format!("--smoothing (default {DEFAULT_SMOOTHING})"),
             Setting::Corners => format!("--corners (default {DEFAULT_CORNERS})"),
             Setting::Despeckle => format!("--despeckle (default {DEFAULT_DESPECKLE})"),

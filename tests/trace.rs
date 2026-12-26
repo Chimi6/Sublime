@@ -7,7 +7,7 @@ use sublime::converters::image;
 use sublime::draw::geom::{Path, Segment};
 use sublime::event::{Context, Event, Sink};
 use sublime::format::formats;
-use sublime::image::tracing::{Colors, Outline, TraceOptions};
+use sublime::image::tracing::{Colors, Outline, Threshold, TraceOptions};
 use sublime::image::{ColorType, Image};
 use sublime::io::png::read_png;
 use sublime::planner::PlanOptions;
@@ -259,7 +259,7 @@ fn the_threshold_moves_the_edge() {
         let drawing = tracer
             .trace(&TraceOptions {
                 colors: Colors::BlackAndWhite,
-                threshold: Some(threshold),
+                threshold: Threshold::At(threshold),
                 ..TraceOptions::default()
             })
             .expect("traces");
@@ -346,7 +346,7 @@ fn any_picture_is_traced() {
                 1 => Colors::BlackAndWhite,
                 _ => Colors::Auto,
             },
-            threshold: None,
+            threshold: Threshold::Auto,
             smoothing: Some(random(101) as u8),
             corners: Some(random(101) as u8),
             despeckle: Some(random(5)),
@@ -615,7 +615,7 @@ fn enlarged(image: &Image, size: u32) -> Image {
 const PIXELS: TraceOptions = TraceOptions {
     shapes: Outline::Pixels,
     colors: Colors::Auto,
-    threshold: None,
+    threshold: Threshold::Auto,
     smoothing: None,
     corners: None,
     despeckle: None,
@@ -799,4 +799,93 @@ fn pixels_go_with_no_other_option() {
         );
     }
     assert!(TraceOptions::default().set("shapes", "squares").is_none());
+}
+
+/// A page of 480 by 360 with pen lines three pixels wide, a solid black
+/// square and a ring, its paper grained, under `light`; and its ink.
+fn page(light: impl Fn(f32, f32) -> f32) -> (Image, Vec<bool>) {
+    let is_ink = |column: u32, row: u32| {
+        let line = 40 + (column / 7 % 5) * 2;
+        let is_line = row < 160 && (row + 100 - line) % 40 < 3 && (30..450).contains(&column);
+        let is_square = (40..180).contains(&column) && (190..330).contains(&row);
+        let away = (column as f32 - 330.0).hypot(row as f32 - 260.0);
+        is_line || is_square || (50.0..70.0).contains(&away)
+    };
+    let mut state = 5u32;
+    let mut pixels = Vec::new();
+    let mut ink = Vec::new();
+    for row in 0..360u32 {
+        for column in 0..480u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = 1.0 + 0.06 * ((state >> 16) as f32 / 65_536.0 - 0.5);
+            let is_dark = is_ink(column, row);
+            let paper = if is_dark { 0.17 } else { 0.93 };
+            let light = light(column as f32 / 480.0, row as f32 / 360.0);
+            pixels.push((255.0 * paper * grain * light) as u8);
+            ink.push(is_dark);
+        }
+    }
+    let image = Image {
+        width: 480,
+        height: 360,
+        color: ColorType::Gray,
+        pixels,
+    };
+    (image, ink)
+}
+
+/// How many pixels are not as `ink` says, but for those beside an edge.
+fn wrong(drawing: &Drawing, ink: &[bool]) -> usize {
+    let made = drawn(&written(drawing), 480);
+    let is_plain = |at: usize| {
+        let near = [
+            at - 481,
+            at - 480,
+            at - 479,
+            at - 1,
+            at + 1,
+            at + 479,
+            at + 480,
+            at + 481,
+        ];
+        near.iter().all(|other| ink[*other] == ink[at])
+    };
+    let inside = (0..ink.len()).filter(|at| (1..359).contains(&(at / 480)) && at % 480 > 0);
+    let wrong = inside.filter(|at| (made.pixels[4 * at] < 128) != ink[*at] && is_plain(*at));
+    wrong.count()
+}
+
+/// A shadow, soft or hard, a fall of the light, or both, take nothing from
+/// a page and add nothing: its lines are there, its solid shapes are solid,
+/// and its paper is clean. One threshold drew the shadow black.
+#[test]
+fn a_page_in_shadow_is_ink_and_paper() {
+    let soft = |across: f32, down: f32| {
+        let into = ((across + 0.3 * down - 0.6) / 0.08).clamp(0.0, 1.0);
+        1.0 - 0.52 * into
+    };
+    let hard = |across: f32, down: f32| if across + 0.3 * down > 0.6 { 0.48 } else { 1.0 };
+    let falling = |across: f32, _: f32| 1.0 - 0.5 * across;
+    let both = |across: f32, down: f32| soft(across, down) * falling(across, down);
+    let lights: [&dyn Fn(f32, f32) -> f32; 4] = [&soft, &hard, &falling, &both];
+    for (place, light) in lights.iter().enumerate() {
+        let (image, ink) = page(light);
+        let mut tracer = tracer(&image);
+        for threshold in [Threshold::Auto, Threshold::Local] {
+            let drawing = tracer
+                .trace(&TraceOptions {
+                    colors: Colors::BlackAndWhite,
+                    threshold,
+                    ..TraceOptions::default()
+                })
+                .expect("traces");
+            let wrong = wrong(&drawing, &ink);
+            assert!(wrong < 20, "light {place}, {threshold:?}: {wrong}");
+            let outlines = drawing.layers.iter().flat_map(|layer| &layer.path.segments);
+            let outlines = outlines.filter(|segment| matches!(segment, Segment::Move(_)));
+            // Thirteen strokes in each of four lines, the square and the ring.
+            let count = outlines.count();
+            assert!(count < 65, "light {place}, {threshold:?}: {count}");
+        }
+    }
 }

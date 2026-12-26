@@ -222,13 +222,13 @@ the loader (`bundles.json` lists it in `files`, and says `tracing: true`).
 |---|---|---|---|
 | `shapes` | `"curves"`, `"pixels"` | `"curves"` | `pixels` is for pixel art (below): every pixel a square in its own colour. It takes none of the options that follow (refused otherwise). |
 | `colors` | `"auto"`, 2 to 64, `"bw"` | `"auto"` | How many colours, transparency not counted; fewer, with a warning, when no more cover an area of their own. `auto`: as many as the picture is found to have, 24 at most by its flat areas. `bw`: black shapes on white. |
-| `threshold` | 0 to 255 | found from the picture | With `bw` only (refused otherwise): what is darker is black. |
+| `threshold` | `"auto"`, `"local"`, 0 to 255 | `"auto"` | With `bw` only (refused otherwise): what is darker is black. A number is for the whole picture; `local` is for each place by the paper around it, for photos and scans of paper with shadows; `auto` is `local` when the picture is a page under uneven light, and else one threshold found from the picture. |
 | `smoothing` | 0 to 100 | 50 | How far a curve may pass from the picture's edge. 0 keeps every wobble; 100 gives the fewest curves. |
 | `corners` | 0 to 100 | 50 | How readily a turn is a sharp corner. 0 rounds them all. |
 | `despeckle` | 0 to 10,000 | 4 | Areas of fewer pixels take the colour around them. |
 
-`formats()` lists them under `svg`'s `write_options` (`colors` as an
-`integer` with `values` for the two words it takes besides).
+`formats()` lists them under `svg`'s `write_options` (`colors` and
+`threshold` as an `integer` with `values` for the words they take besides).
 
 - **`trace(options, { signal })`** resolves to `{ status, svg, bytes,
   message, width, height, colors, nodes, warnings, losses }`: `svg` the

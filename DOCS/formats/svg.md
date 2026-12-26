@@ -134,6 +134,33 @@ second drawing is taken when it is about as near to the picture, with a
 warning that a larger picture traces better. Transparency is an area like any
 other, not painted; areas that are see-through keep their opacity.
 
+### Black and white, and paper in shadow
+
+`--colors bw` parts black from white at one lightness, halfway between the
+means of the two groups that part best, or at `--threshold <n>`. On a
+photographed page that draws the shadows black, so there the light is divided
+out first (`light`): `--threshold local` asks for it, and without a threshold
+it is done when the picture is a page under uneven light.
+
+- **The light** is the lightness of the paper, by cells, 256 along the longer
+  side. Dark things up to 11 cells wide (4% of the picture) are filled from
+  what is round them; a shadow, being wider, stays and keeps its edge.
+- **A solid shape** is wider too. It is told from a shadow by its edge: a
+  shadow leaves over 38% of the paper's value and ink does not, nor does a
+  shadow have a colour of its own. Such a shape takes the light of the paper
+  around it, from its edge inwards, and so stays solid. A wide grey area on
+  paper is not to be told from a shadow, and becomes white.
+- **Ink and paper**: with the light gone, the threshold lies halfway from the
+  paper's value to the ink's, but at least five times the paper's own grain
+  below it, so that texture makes no specks and pencil is found.
+- **When it is done unasked.** All of these: 200 pixels or more on the longer
+  side, nothing transparent, the darkest light 20% to 85% of the brightest,
+  solid shapes over at most 60%, paper and ink together at least 88% and ink
+  at most half, and a grain or noise all over the paper, which a drawing has
+  not (nor has a photo that was smoothed: ask for `local` there).
+  Otherwise the drawing is what it was before. None of the drawings and
+  photos tried was taken for a page (`DOCS/benchmarks/trace.md`).
+
 ### Pixel art
 
 `--shapes pixels` (`src/trace/pixels.rs`) draws the picture's own pixels

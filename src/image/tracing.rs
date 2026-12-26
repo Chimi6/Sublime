@@ -16,6 +16,30 @@ pub enum Colors {
     BlackAndWhite,
 }
 
+/// The lightness that parts black from white.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Threshold {
+    /// Found from the picture: one for all of it, or, when it is a page
+    /// under uneven light, as `Local`.
+    #[default]
+    Auto,
+    /// For each place by the paper around it.
+    Local,
+    /// This one, 0 to 255.
+    At(u8),
+}
+
+impl Threshold {
+    /// `auto`, `local`, or a lightness.
+    pub fn parse(text: &str) -> Option<Threshold> {
+        match text {
+            "auto" => Some(Threshold::Auto),
+            "local" => Some(Threshold::Local),
+            lightness => lightness.parse().ok().map(Threshold::At),
+        }
+    }
+}
+
 /// What the shapes of a drawing are made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Outline {
@@ -45,9 +69,8 @@ pub const MAX_DESPECKLE: u32 = 10_000;
 pub struct TraceOptions {
     pub shapes: Outline,
     pub colors: Colors,
-    /// The lightness, 0 to 255, below which black and white is black;
-    /// found from the picture when absent.
-    pub threshold: Option<u8>,
+    /// Below which lightness black and white is black.
+    pub threshold: Threshold,
     /// 0 (every wobble of the edge kept) to 100 (the fewest curves).
     pub smoothing: Option<u8>,
     /// 0 (every corner rounded) to 100 (every turn a corner).
@@ -93,7 +116,7 @@ impl TraceOptions {
         match name {
             "shapes" => self.shapes = Outline::parse(value)?,
             "colors" => self.colors = Colors::parse(value)?,
-            "threshold" => self.threshold = Some(value.parse().ok()?),
+            "threshold" => self.threshold = Threshold::parse(value)?,
             "smoothing" => self.smoothing = Some(share(value)?),
             "corners" => self.corners = Some(share(value)?),
             "despeckle" => {
@@ -110,7 +133,7 @@ impl TraceOptions {
         match name {
             "shapes" => "curves or pixels",
             "colors" => "auto, a number from 2 to 64, or bw",
-            "threshold" => "a number from 0 to 255",
+            "threshold" => "auto, local, or a number from 0 to 255",
             "despeckle" => "an area in pixels from 0 to 10000",
             _ => "a number from 0 to 100",
         }
@@ -121,7 +144,7 @@ impl TraceOptions {
         let given = [
             (self.shapes != Outline::Curves, Setting::Shapes),
             (self.colors != Colors::Auto, Setting::Colors),
-            (self.threshold.is_some(), Setting::Threshold),
+            (self.threshold != Threshold::Auto, Setting::Threshold),
             (self.smoothing.is_some(), Setting::Smoothing),
             (self.corners.is_some(), Setting::Corners),
             (self.despeckle.is_some(), Setting::Despeckle),
@@ -140,7 +163,8 @@ impl TraceOptions {
                 "--shapes pixels draws every pixel as it is: --colors, --threshold, --smoothing, --corners and --despeckle do not go with it",
             );
         }
-        let is_misplaced = self.threshold.is_some() && self.colors != Colors::BlackAndWhite;
+        let is_misplaced =
+            self.threshold != Threshold::Auto && self.colors != Colors::BlackAndWhite;
         is_misplaced.then_some("--threshold parts black from white: it goes with --colors bw")
     }
 }
